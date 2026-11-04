@@ -368,3 +368,26 @@ test('后端报错时在段落下方显示错误', { skip: !JSDOM && '未安装 
   assert.equal(span.getAttribute('data-bt-state'), 'error');
   assert.match(span.textContent, /401/);
 });
+
+test('段落里的未知标签（如 <end of="">）按行内处理，不把一段拆成两段', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  // 摘自 jalammar.github.io/illustrated-transformer：作者写的 <end of sentence> 被解析成了未知元素
+  const html =
+    '<body><p id="p">The following steps repeat the process until a special <end of="" sentence="">' +
+    ' symbol is reached indicating the transformer decoder has completed its output.</end></p>' +
+    '<p id="q">Custom inline <my-tag>element text</my-tag> stays together.</p>' +
+    '<section id="s">Lead text before a block child.<foo-box style="display:block">Block custom element body.</foo-box></section></body>';
+  const ctx = boot(html, {});
+  await tick();
+  await ctx.send({ type: 'bt:translate' });
+  await tick(300);
+
+  const doc = ctx.window.document;
+  const p = doc.getElementById('p');
+  assert.equal(p.querySelectorAll('.bt-translation').length, 1, '整段只应有一条译文');
+  assert.equal(p.lastElementChild.className, 'bt-translation');
+  assert.ok(p.lastElementChild.textContent.includes('until a special symbol is reached'));
+  assert.equal(doc.getElementById('q').querySelectorAll('.bt-translation').length, 1);
+
+  // 显式设成块级的自定义元素仍然单独成段
+  assert.equal(doc.querySelectorAll('#s .bt-translation').length, 2);
+});

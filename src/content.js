@@ -131,7 +131,29 @@
     if (node.nodeType !== Node.ELEMENT_NODE) return false;
     if (isBlockMath(node)) return false;
     if (isMathRoot(node)) return true;
-    return INLINE_TAGS.has(node.tagName.toUpperCase());
+    if (INLINE_TAGS.has(node.tagName.toUpperCase())) return true;
+    return isInlineCustom(node);
+  }
+
+  /**
+   * 非标准元素（浏览器不认识的标签、自定义元素）默认是 display:inline。
+   * 常见于正文里直接写了尖括号文本，比如 "a special <end of sentence> symbol"
+   * 会被解析成 <end of="" sentence="">，把后半段包起来；按块级处理就会把一段拆成两段。
+   * 只要它实际渲染为行内、且内部没有块级子元素，就当作行内元素。
+   */
+  function isInlineCustom(el) {
+    const isUnknown =
+      el.tagName.includes('-') ||
+      (typeof HTMLUnknownElement !== 'undefined' && el instanceof HTMLUnknownElement);
+    if (!isUnknown || el.shadowRoot) return false; // 带 Shadow DOM 的组件保持原有处理方式
+    let display;
+    try {
+      display = getComputedStyle(el).display;
+    } catch {
+      return false;
+    }
+    if (display !== 'inline') return false;
+    return Array.from(el.children).every(isInline);
   }
 
   /* -------------------------------------------------------- 段落收集 */
