@@ -63,3 +63,12 @@ html.bt-style-card .bt-translation {
     background: rgba(140, 170, 255, 0.1) !important;
   }
 }
+
+/* 打印 / 导出 PDF 时隐藏悬浮按钮，译文照常输出 */
+@media print {
+  #bilingual-translate-root { display: none !important; }
+  .bt-translation { break-inside: avoid; }
+  /* 页面里设置了 overflow: scroll 的容器（如 distill 模板的目录栏）打印时会留下一条滚动条 */
+  * { scrollbar-width: none !important; }
+  *::-webkit-scrollbar { display: none !important; }
+}
