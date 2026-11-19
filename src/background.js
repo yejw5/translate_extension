@@ -31,28 +31,39 @@ chrome.commands.onCommand.addListener(async (cmd) => {
   if (tab && tab.id != null) toggleTab(tab.id);
 });
 
+/** 只和顶层框架对话：顶层负责界面、汇总进度，再把指令转发给各个 iframe */
+const TOP = { frameId: 0 };
+
 /** content script 可能未注入（扩展刚安装/刷新），需要时补注入 */
 async function ensureContent(tabId) {
   try {
-    const pong = await chrome.tabs.sendMessage(tabId, { type: 'bt:ping' });
+    const pong = await chrome.tabs.sendMessage(tabId, { type: 'bt:ping' }, TOP);
     if (pong && pong.ok) return true;
   } catch {
     /* 未注入 */
   }
   try {
-    await chrome.scripting.insertCSS({ target: { tabId }, files: ['src/content.css'] });
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['src/content.js'] });
+    const target = { tabId, allFrames: true };
+    await chrome.scripting.insertCSS({ target, files: ['src/content.css'] });
+    await chrome.scripting.executeScript({ target, files: ['src/content.js'] });
     return true;
   } catch (e) {
-    console.warn('[对照翻译] 无法注入脚本：', e.message);
-    return false;
+    // 个别 iframe 不允许注入时，只给顶层注入也能用
+    try {
+      await chrome.scripting.insertCSS({ target: { tabId }, files: ['src/content.css'] });
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['src/content.js'] });
+      return true;
+    } catch {
+      console.warn('[对照翻译] 无法注入脚本：', e.message);
+      return false;
+    }
   }
 }
 
 async function toggleTab(tabId) {
   if (!(await ensureContent(tabId))) return;
   try {
-    await chrome.tabs.sendMessage(tabId, { type: 'bt:toggle' });
+    await chrome.tabs.sendMessage(tabId, { type: 'bt:toggle' }, TOP);
   } catch (e) {
     console.warn('[对照翻译]', e.message);
   }
@@ -145,7 +156,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'bt:tabAction': {
           const tabId = msg.tabId;
           if (!(await ensureContent(tabId))) throw new Error('当前页面不允许注入脚本（如 Chrome 商店、设置页）');
-          const res = await chrome.tabs.sendMessage(tabId, { type: msg.action, payload: msg.payload });
+          const res = await chrome.tabs.sendMessage(tabId, { type: msg.action, payload: msg.payload }, TOP);
+          sendResponse({ ok: true, result: res });
+          break;
+        }
+        // 顶层框架 → 所有框架（iframe 里的脚本处理 bt:frame* 指令，顶层自己忽略）
+        case 'bt:broadcast': {
+          const tabId = sender.tab && sender.tab.id;
+          if (tabId == null || sender.frameId !== 0) throw new Error('只有顶层框架可以广播');
+          chrome.tabs.sendMessage(tabId, msg.message).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+        }
+        // iframe → 顶层：进度上报、加入正在进行的翻译
+        case 'bt:frameProgress':
+        case 'bt:frameJoin': {
+          const tabId = sender.tab && sender.tab.id;
+          if (tabId == null || !sender.frameId) throw new Error('只接受 iframe 发来的消息');
+          const res = await chrome.tabs
+            .sendMessage(tabId, { ...msg, frameId: sender.frameId }, TOP)
+            .catch(() => null);
           sendResponse({ ok: true, result: res });
           break;
         }

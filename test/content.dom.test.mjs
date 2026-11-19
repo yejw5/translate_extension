@@ -391,3 +391,136 @@ test('段落里的未知标签（如 <end of="">）按行内处理，不把一�
   // 显式设成块级的自定义元素仍然单独成段
   assert.equal(doc.querySelectorAll('#s .bt-translation').length, 2);
 });
+
+/**
+ * 顶层页面 + 一个 iframe，各自装载 content.js；
+ * 用一个假的 background 按 frameId 转发消息（广播、进度上报、加入翻译）。
+ */
+async function bootFrames(topHtml, frameHtml, { frameSize } = {}) {
+  const dom = new JSDOM(topHtml, {
+    url: 'https://huggingface.co/spaces/x/y',
+    pretendToBeVisual: true,
+    runScripts: 'outside-only',
+  });
+  const topWin = dom.window;
+  const iframe = topWin.document.createElement('iframe');
+  topWin.document.body.appendChild(iframe);
+  const frameWin = iframe.contentWindow;
+  frameWin.document.body.innerHTML = frameHtml;
+  if (frameSize) {
+    Object.defineProperty(frameWin, 'innerWidth', { value: frameSize[0] });
+    Object.defineProperty(frameWin, 'innerHeight', { value: frameSize[1] });
+  }
+
+  const ctx = { requests: [], frames: [] };
+  const deliver = (frameId, msg) =>
+    new Promise((resolve) => {
+      const f = ctx.frames[frameId];
+      const handled = f.listeners.some((l) => l(msg, {}, resolve) === true);
+      if (!handled) resolve(undefined);
+    });
+
+  async function background(msg, frameId) {
+    switch (msg.type) {
+      case 'bt:init':
+        return {
+          ok: true,
+          settings: { ...BASE_SETTINGS },
+          languages: [{ code: 'en', name: '英语' }, { code: 'zh-Hans', name: '简体中文' }],
+        };
+      case 'bt:translate':
+        ctx.requests.push({ frameId, items: msg.items });
+        return { ok: true, translations: msg.items.map((t) => '【译】' + t) };
+      case 'bt:broadcast':
+        assert.equal(frameId, 0);
+        ctx.frames.forEach((_, id) => deliver(id, msg.message));
+        return { ok: true };
+      case 'bt:frameProgress':
+      case 'bt:frameJoin':
+        assert.notEqual(frameId, 0);
+        return { ok: true, result: await deliver(0, { ...msg, frameId }) };
+      default:
+        return { ok: true };
+    }
+  }
+
+  for (const [frameId, w] of [topWin, frameWin].entries()) {
+    const f = { listeners: [], window: w };
+    ctx.frames[frameId] = f;
+    w.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage(msg, cb) {
+          Promise.resolve()
+            .then(() => background(msg, frameId))
+            .then((res) => cb && cb(res));
+        },
+        onMessage: { addListener: (l) => f.listeners.push(l) },
+      },
+      storage: { onChanged: { addListener() {} } },
+    };
+  }
+  // 先装载顶层，再装载 iframe（和浏览器里的顺序一致）
+  topWin.eval(CONTENT);
+  await tick();
+  frameWin.eval(CONTENT);
+  await tick();
+  ctx.top = topWin;
+  ctx.frame = frameWin;
+  ctx.send = (msg) => deliver(0, msg);
+  return ctx;
+}
+
+const FRAME_ARTICLE = `<article>
+  <p>Training a large language model across thousands of GPUs requires careful parallelism.</p>
+  <p>Data parallelism replicates the model and splits the batch across devices.</p>
+</article>`;
+
+test('iframe：顶层发起翻译，iframe 翻译自己的正文，进度汇总到顶层', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  const ctx = await bootFrames('<html><body></body></html>', FRAME_ARTICLE);
+  assert.ok(ctx.top.document.getElementById('bilingual-translate-root'), '顶层有悬浮按钮');
+  assert.ok(!ctx.frame.document.getElementById('bilingual-translate-root'), 'iframe 里没有悬浮按钮');
+
+  await ctx.send({ type: 'bt:translate' });
+  await tick(400);
+  assert.ok(ctx.requests.some((r) => r.frameId === 1), 'iframe 发出了翻译请求');
+  const spans = ctx.frame.document.querySelectorAll('.bt-translation');
+  assert.equal(spans.length, 2);
+  assert.match(spans[0].textContent, /^【译】Training/);
+
+  const status = await ctx.send({ type: 'bt:status' });
+  assert.equal(status.phase, 'done');
+  assert.equal(status.total, 2);
+  assert.equal(status.done, 2);
+
+  await ctx.send({ type: 'bt:toggle' }); // 已完成 → 恢复原文
+  await tick(200);
+  assert.equal(ctx.frame.document.querySelectorAll('.bt-translation').length, 0);
+  assert.equal((await ctx.send({ type: 'bt:status' })).phase, 'idle');
+});
+
+test('iframe：翻译开始后才加载的 iframe 自动跟上', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  const dom = await bootFrames('<html><body><p>Top level paragraph that should be translated too.</p></body></html>', '');
+  await dom.send({ type: 'bt:translate' });
+  await tick(300);
+  // 模拟 iframe 重新加载：新文档、新脚本实例，启动时发 bt:frameJoin
+  const f = dom.frames[1];
+  f.listeners.length = 0;
+  f.window.__BT_LOADED__ = false;
+  f.window.document.body.innerHTML = FRAME_ARTICLE;
+  f.window.eval(CONTENT);
+  await tick(400);
+  assert.equal(f.window.document.querySelectorAll('.bt-translation').length, 2);
+  assert.equal((await dom.send({ type: 'bt:status' })).total, 3);
+});
+
+test('iframe：太小的 iframe（广告等）不翻译', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  const ctx = await bootFrames('<html><body><p>Top level paragraph that should be translated too.</p></body></html>', FRAME_ARTICLE, {
+    frameSize: [300, 250],
+  });
+  await ctx.send({ type: 'bt:translate' });
+  await tick(400);
+  assert.ok(!ctx.requests.some((r) => r.frameId === 1));
+  assert.equal(ctx.frame.document.querySelectorAll('.bt-translation').length, 0);
+  assert.equal(ctx.top.document.querySelectorAll('.bt-translation').length, 1);
+});

@@ -32,7 +32,20 @@
   const LATIN_RE = /[A-Za-z\u00c0-\u024f]/u;
   const HTML_NS = 'http://www.w3.org/1999/xhtml';
 
+  // 顶层框架负责悬浮按钮、汇总进度并把指令转发给 iframe；iframe 里只翻译自己的 DOM
+  const IS_TOP = (() => {
+    try {
+      return window.top === window;
+    } catch {
+      return false;
+    }
+  })();
+  // 太小的 iframe（广告、按钮、验证码）不翻译
+  const MIN_FRAME_W = 400;
+  const MIN_FRAME_H = 200;
+
   const state = {
+    frames: new Map(), // 仅顶层使用：frameId → 子框架上报的进度
     settings: null,
     phase: 'idle', // idle | running | done
     total: 0,
@@ -475,7 +488,11 @@
     state.phase = 'idle';
     state.total = state.done = state.failed = 0;
     state.lastError = '';
-    ui.update();
+    if (IS_TOP) {
+      state.frames.clear();
+      broadcast({ type: 'bt:frameRestore' });
+    }
+    notify();
   }
 
   /* ---------------------------------------------------------- 批处理 */
@@ -521,7 +538,7 @@
     if (!targets.length) return;
     const batches = makeBatches(targets);
     state.total += targets.length;
-    ui.update();
+    notify();
 
     const jobs = batches.map((batch) => async () => {
       const spans = batch.map(({ el }) => placeholder(el));
@@ -548,33 +565,99 @@
         state.lastError = res.error || '未知错误';
         spans.forEach((s) => failPlaceholder(s, state.lastError));
       }
-      ui.update();
+      notify();
     });
 
     await runPool(jobs, state.settings.concurrency);
   }
 
-  async function translatePage() {
+  async function translatePage(langs) {
     if (state.phase === 'running') return;
     await loadSettings();
+    if (langs) {
+      if (langs.sourceLang) state.settings.sourceLang = langs.sourceLang;
+      if (langs.targetLang) state.settings.targetLang = langs.targetLang;
+    }
     state.abort = { aborted: false };
     state.phase = 'running';
     state.total = state.done = state.failed = 0;
     state.lastError = '';
-    ui.update();
+    if (IS_TOP) {
+      state.frames.clear();
+      broadcast({ type: 'bt:frameTranslate', payload: currentLangs() });
+    }
+    notify();
 
-    const targets = collectTargets(document.body);
-    if (!targets.length) {
-      state.phase = 'done';
-      state.lastError = '页面上没有找到需要翻译的文字';
+    const targets = document.body ? collectTargets(document.body) : [];
+    if (targets.length) await translateTargets(targets);
+    if (state.abort.aborted) return;
+    state.phase = 'done';
+    notify();
+    if (state.settings.autoTranslateNew) startObserver();
+  }
+
+  function currentLangs() {
+    return { sourceLang: state.settings.sourceLang, targetLang: state.settings.targetLang };
+  }
+
+  /* ------------------------------------------------- 多框架协作 */
+
+  /** 顶层 → 所有 iframe（经 background 转发） */
+  function broadcast(message) {
+    send({ type: 'bt:broadcast', message });
+  }
+
+  /** 状态变化：顶层刷新界面，iframe 把进度报给顶层 */
+  function notify() {
+    if (IS_TOP) {
       ui.update();
       return;
     }
-    await translateTargets(targets);
-    if (state.abort.aborted) return;
-    state.phase = 'done';
-    ui.update();
-    if (state.settings.autoTranslateNew) startObserver();
+    send({
+      type: 'bt:frameProgress',
+      progress: {
+        phase: state.phase,
+        total: state.total,
+        done: state.done,
+        failed: state.failed,
+        error: state.lastError,
+      },
+    });
+  }
+
+  /** 顶层自身 + 各 iframe 的合计进度 */
+  function aggregate() {
+    const agg = {
+      phase: state.phase,
+      total: state.total,
+      done: state.done,
+      failed: state.failed,
+      error: state.lastError,
+    };
+    for (const f of state.frames.values()) {
+      agg.total += f.total || 0;
+      agg.done += f.done || 0;
+      agg.failed += f.failed || 0;
+      if (!agg.error && f.error) agg.error = f.error;
+      if (f.phase === 'running') agg.phase = 'running';
+      else if (f.phase === 'done' && agg.phase === 'idle') agg.phase = 'done';
+    }
+    return agg;
+  }
+
+  function frameBigEnough() {
+    return window.innerWidth >= MIN_FRAME_W && window.innerHeight >= MIN_FRAME_H;
+  }
+
+  /** 中断进行中的翻译，清掉尚未返回的占位 */
+  function abortRun() {
+    if (state.abort) state.abort.aborted = true;
+    document.querySelectorAll('.bt-translation[data-bt-state="loading"]').forEach((s) => {
+      const host = s.parentElement;
+      s.remove();
+      if (host) host.removeAttribute(DONE_ATTR);
+    });
+    if (state.phase === 'running') state.phase = state.done ? 'done' : 'idle';
   }
 
   /* ------------------------------------------------- 动态内容监听 */
@@ -603,10 +686,10 @@
         for (const n of nodes) targets.push(...collectTargets(n));
         if (targets.length) {
           state.phase = 'running';
-          ui.update();
+          notify();
           await translateTargets(targets);
           state.phase = 'done';
-          ui.update();
+          notify();
         }
       }, 900);
     });
@@ -754,7 +837,7 @@
 
     update() {
       if (!this.host) return;
-      const { phase, total, done, failed } = state;
+      const { phase, total, done, failed, error } = aggregate();
       const fab = this.els.fab;
       fab.setAttribute('data-phase', phase);
       this.els.wrap.setAttribute('data-pos', state.settings.buttonPosition);
@@ -774,10 +857,11 @@
 
       let msg = '';
       if (phase === 'running') msg = `已完成 ${done + failed}/${total} 段`;
+      else if (phase === 'done' && !total) msg = '页面上没有找到需要翻译的文字';
       else if (phase === 'done') msg = `共 ${total} 段，成功 ${done} 段${failed ? `，失败 ${failed} 段` : ''}`;
-      if (state.lastError) msg += (msg ? '\n' : '') + state.lastError;
+      if (error) msg += (msg ? '\n' : '') + error;
       this.els.status.textContent = msg;
-      this.els.status.classList.toggle('err', Boolean(state.lastError));
+      this.els.status.classList.toggle('err', Boolean(error));
     },
   };
 
@@ -800,24 +884,22 @@
   }
 
   function restoreIfNeeded() {
-    if (state.phase !== 'idle') restore();
+    if (aggregate().phase !== 'idle') restore();
   }
 
   function toggle() {
-    if (state.phase === 'running') {
-      state.abort.aborted = true;
-      // 清掉尚未返回的占位
-      document.querySelectorAll('.bt-translation[data-bt-state="loading"]').forEach((s) => {
-        const host = s.parentElement;
-        s.remove();
-        if (host) host.removeAttribute(DONE_ATTR);
-      });
-      state.phase = state.done ? 'done' : 'idle';
+    const phase = aggregate().phase;
+    if (phase === 'running') {
+      abortRun();
+      broadcast({ type: 'bt:frameAbort' });
+      for (const f of state.frames.values()) {
+        if (f.phase === 'running') f.phase = f.done ? 'done' : 'idle';
+      }
       state.lastError = '已取消';
       ui.update();
       return;
     }
-    if (state.phase === 'done') restore();
+    if (phase === 'done') restore();
     else translatePage();
   }
 
@@ -834,7 +916,12 @@
     return state.settings;
   }
 
+  // iframe 只接收顶层转发的 bt:frame* 指令；顶层接收弹窗/后台指令和 iframe 的上报
+  const SUB_FRAME_MSGS = new Set(['bt:frameTranslate', 'bt:frameRestore', 'bt:frameAbort']);
+
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg.type !== 'string') return false;
+    if (IS_TOP === SUB_FRAME_MSGS.has(msg.type)) return false;
     (async () => {
       if (!state.settings) {
         try {
@@ -844,13 +931,18 @@
           return;
         }
       }
+      if (!IS_TOP) {
+        handleFrameCommand(msg);
+        sendResponse({ ok: true });
+        return;
+      }
       switch (msg.type) {
         case 'bt:ping':
           sendResponse({ ok: true });
           break;
         case 'bt:toggle':
           toggle();
-          sendResponse({ ok: true, phase: state.phase });
+          sendResponse({ ok: true, phase: aggregate().phase });
           break;
         case 'bt:translate':
           if (msg.payload) {
@@ -858,7 +950,7 @@
             if (msg.payload.targetLang) state.settings.targetLang = msg.payload.targetLang;
           }
           restoreIfNeeded();
-          translatePage();
+          translatePage(msg.payload);
           sendResponse({ ok: true });
           break;
         case 'bt:restore':
@@ -866,14 +958,19 @@
           sendResponse({ ok: true });
           break;
         case 'bt:status':
-          sendResponse({
-            ok: true,
-            phase: state.phase,
-            total: state.total,
-            done: state.done,
-            failed: state.failed,
-            error: state.lastError,
-          });
+          sendResponse({ ok: true, ...aggregate() });
+          break;
+        case 'bt:frameProgress':
+          // 顶层已恢复原文时，忽略 iframe 迟到的上报
+          if (state.phase !== 'idle' && msg.frameId) {
+            state.frames.set(msg.frameId, msg.progress || {});
+            ui.update();
+          }
+          sendResponse({ ok: true });
+          break;
+        case 'bt:frameJoin':
+          // 翻译开始后才加载出来的 iframe：告诉它要不要跟着翻译
+          sendResponse({ ok: true, active: state.phase !== 'idle', langs: currentLangs() });
           break;
         default:
           sendResponse({ ok: false, error: 'unknown' });
@@ -881,6 +978,23 @@
     })();
     return true;
   });
+
+  function handleFrameCommand(msg) {
+    switch (msg.type) {
+      case 'bt:frameTranslate':
+        if (!frameBigEnough()) return;
+        if (state.phase !== 'idle') restore();
+        translatePage(msg.payload);
+        break;
+      case 'bt:frameRestore':
+        if (state.phase !== 'idle') restore();
+        break;
+      case 'bt:frameAbort':
+        abortRun();
+        notify();
+        break;
+    }
+  }
 
   function applyDisplayStyle() {
     const root = document.documentElement;
@@ -892,6 +1006,7 @@
     if (area !== 'sync' || !changes.settings) return;
     await loadSettings();
     applyDisplayStyle();
+    if (!IS_TOP) return;
     if (state.settings.showButton) ui.mount();
     else ui.unmount();
     ui.update();
@@ -905,6 +1020,13 @@
       return;
     }
     applyDisplayStyle();
+    if (!IS_TOP) {
+      // 顶层已经在翻译（或已翻译完）时，新加载的 iframe 直接跟上
+      const res = await send({ type: 'bt:frameJoin' });
+      const top = res && res.result;
+      if (top && top.active && frameBigEnough()) translatePage(top.langs);
+      return;
+    }
     if (state.settings.showButton) ui.mount();
 
     const hosts = state.settings.autoTranslateHosts || [];
