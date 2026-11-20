@@ -110,40 +110,90 @@
   }
 
   /**
-   * 数学公式的根元素（MathJax 3 的 <mjx-container>、MathJax 2、KaTeX、原生 MathML）。
-   * 这类元素的字形多由 CSS 生成，文本拿不到；整体当作一个不可拆的行内元素，
-   * 译文里原样克隆过去。
+   * 数学公式的根元素（MathJax 3 的 <mjx-container>、MathJax 2、KaTeX、原生 MathML、
+   * Distill 的 <d-math>）。这类元素的字形多由 CSS 或 Shadow DOM 生成，文本拿不到；
+   * 整体当作一个不可拆的行内元素，译文里原样克隆过去。
    */
   function isMathRoot(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     const tag = el.tagName.toUpperCase();
-    if (tag === 'MJX-CONTAINER' || tag === 'MATH') return true;
+    if (tag === 'MJX-CONTAINER' || tag === 'MATH' || tag === 'D-MATH') return true;
+    if (tag === 'IMG') return isFormulaImage(el);
     const cl = el.classList;
     return !!cl && (cl.contains('katex') || cl.contains('MathJax') ||
-      cl.contains('MathJax_CHTML') || cl.contains('MathJax_SVG'));
+      cl.contains('MathJax_CHTML') || cl.contains('MathJax_SVG') ||
+      cl.contains('mwe-math-element')); // MediaWiki：隐藏的 MathML + SVG 图片
   }
 
-  /** 独占一行的公式（$$…$$），不并入段落 */
+  // 公式图片：WordPress.com（img.latex）、CodeCogs、知乎（eeimg）、Wikimedia 渲染服务等
+  const FORMULA_SRC_RE = /latex\.php|codecogs\.com|[?&]tex=|\/math\/render\/|mathtex|\/equation\b/i;
+
+  function isFormulaImage(img) {
+    if (img.hasAttribute('eeimg')) return true;
+    const cl = img.classList;
+    if (cl.contains('latex') || cl.contains('tex') || cl.contains('math') ||
+      cl.contains('mwe-math-fallback-image-inline')) return true;
+    return FORMULA_SRC_RE.test(img.getAttribute('src') || '');
+  }
+
+  /** 独占一行的公式（$$…$$、<d-math block>），不并入段落 */
   function isBlockMath(el) {
     if (el.classList && (el.classList.contains('katex-display') || el.classList.contains('MathJax_Display'))) return true;
     if (!isMathRoot(el)) return false;
+    const tag = el.tagName.toUpperCase();
+    if (tag === 'D-MATH') return el.hasAttribute('block');
+    if (el.classList.contains('mwe-math-element')) {
+      return el.classList.contains('mwe-math-element-block') ||
+        !!el.querySelector('.mwe-math-fallback-image-display, .mwe-math-mathml-display');
+    }
     const d = el.getAttribute('display');
     return d === 'true' || d === 'block';
   }
 
-  /** 公式的可读文本，只用来给模型提供上下文；渲染时直接克隆原元素 */
+  /** 不渲染的元素（MathJax 2 留在段落里的 <script type="math/tex">、Wikipedia 的 <link> 等）不应把段落拆开 */
+  const NON_RENDERED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META']);
+
+  /**
+   * 自带 Shadow DOM 且没有 <slot> 的自定义元素（Distill 的 <d-cite>、<d-code> 等）：
+   * 页面上显示的内容全部来自 Shadow DOM，light DOM 里的文本根本不显示。
+   * 这类元素内部不翻译（往里插译文还会被组件当成自己的内容重新渲染）。
+   */
+  function isOpaqueComponent(el) {
+    if (!el.tagName.includes('-')) return false;
+    const root = el.shadowRoot;
+    return !!root && !root.querySelector('slot');
+  }
+
+  /** 行内显示的公式或封闭组件：整体当作一个不可拆的行内元素，译文里克隆过去 */
+  function isAtomicInline(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (isMathRoot(el)) return !isBlockMath(el);
+    if (!isOpaqueComponent(el)) return false;
+    try {
+      return getComputedStyle(el).display.startsWith('inline');
+    } catch {
+      return false;
+    }
+  }
+
+  /** 公式的可读文本（优先 TeX 源码），只用来给模型提供上下文；渲染时直接克隆原元素 */
   function mathText(el) {
+    const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    if (el.tagName.toUpperCase() === 'IMG') return clean(el.getAttribute('alt') || el.getAttribute('title'));
     const tex = el.querySelector('annotation[encoding="application/x-tex"]');
+    if (tex) return clean(tex.textContent);
+    const alt = el.querySelector('img[alt]'); // MediaWiki 回退图片的 alt 是 TeX
+    if (alt && clean(alt.getAttribute('alt'))) return clean(alt.getAttribute('alt'));
     const mml = el.tagName.toUpperCase() === 'MATH' ? el : el.querySelector('math');
-    const raw = (tex || mml || el).textContent || '';
-    return raw.replace(/\s+/g, ' ').trim();
+    return clean((mml || el).textContent);
   }
 
   function isInline(node) {
     if (node.nodeType === Node.TEXT_NODE) return true;
     if (node.nodeType !== Node.ELEMENT_NODE) return false;
     if (isBlockMath(node)) return false;
-    if (isMathRoot(node)) return true;
+    if (isAtomicInline(node)) return true;
+    if (NON_RENDERED_TAGS.has(node.tagName.toUpperCase())) return true;
     if (INLINE_TAGS.has(node.tagName.toUpperCase())) return true;
     return isInlineCustom(node);
   }
@@ -178,7 +228,7 @@
 
     function visit(el) {
       if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
-      if (isMathRoot(el) || isBlockMath(el)) return;
+      if (isMathRoot(el) || isBlockMath(el) || isOpaqueComponent(el)) return;
       if (el.namespaceURI && el.namespaceURI !== HTML_NS) return; // SVG / MathML 等
       if (SKIP_TAGS.has(el.tagName.toUpperCase()) || isOurs(el)) return;
       if (el.hasAttribute(DONE_ATTR)) return;
@@ -191,7 +241,7 @@
       );
       if (!hasBlockChild) {
         const { text, keeps } = buildText(children);
-        if (shouldTranslateText(stripMarkers(text))) out.push({ el, text, keeps });
+        if (shouldTranslateText(proseOf(text, keeps))) out.push({ el, text, keeps });
         return;
       }
 
@@ -200,7 +250,7 @@
       const flush = () => {
         if (!run.length) return;
         const { text, keeps } = buildText(run);
-        if (text.length >= 12 && shouldTranslateText(stripMarkers(text))) {
+        if (text.length >= 12 && shouldTranslateText(proseOf(text, keeps))) {
           const wrapper = document.createElement('span');
           wrapper.setAttribute('data-bt-run', '1');
           run[0].parentNode.insertBefore(wrapper, run[0]);
@@ -241,7 +291,7 @@
       if (node.nodeType !== Node.ELEMENT_NODE) return '';
       const tag = node.tagName.toUpperCase();
       if (tag === 'BR') return '\n';
-      if (isMathRoot(node)) {
+      if (isAtomicInline(node)) {
         const tex = mathText(node) || '*';
         if (!preserve || insideKeep || keeps.length >= MAX_KEEPS) return tex;
         const idx = keeps.length;
@@ -266,6 +316,17 @@
   /** 去掉 <kN> 标记；容忍模型写成 <k0 或 </k0 这类缺角的形式 */
   function stripMarkers(text) {
     return text.replace(/<\/?k\d+>?/g, '');
+  }
+
+  /**
+   * 用来判断“要不要翻译”的正文：去掉公式等整体克隆的元素，
+   * 只有一个公式（比如居中的公式图片）的段落不送翻。
+   */
+  function proseOf(text, keeps) {
+    const s = text.replace(/<k(\d+)>[\s\S]*?<\/k\1>/g, (all, i) =>
+      isAtomicInline(keeps[Number(i)]) ? ' ' : all
+    );
+    return stripMarkers(s);
   }
 
   /** 折叠行内空白，保留换行结构 */
@@ -296,7 +357,7 @@
           counts.set(p, (counts.get(p) || 0) + len);
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const tag = child.tagName.toUpperCase();
-          if (isOurs(child) || SKIP_TAGS.has(tag) || isMathRoot(child)) continue;
+          if (isOurs(child) || SKIP_TAGS.has(tag) || isMathRoot(child) || isOpaqueComponent(child)) continue;
           walk(child);
         }
       }
@@ -434,8 +495,8 @@
   function renderKeep(parent, ctx, idx, raw) {
     const src = ctx.keeps[idx];
     const inner = stripTags(raw, ctx);
-    if (src && isMathRoot(src)) {
-      // 公式整体克隆，忽略模型返回的内容
+    if (src && isAtomicInline(src)) {
+      // 公式 / 封闭组件整体克隆，忽略模型返回的内容（自定义元素插入后会自行重新渲染）
       const clone = src.cloneNode(true);
       clone.removeAttribute('id');
       clone.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));

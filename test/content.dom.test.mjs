@@ -392,6 +392,94 @@ test('段落里的未知标签（如 <end of="">）按行内处理，不把一�
   assert.equal(doc.querySelectorAll('#s .bt-translation').length, 2);
 });
 
+test('Distill 的 <d-math>/<d-cite>（Shadow DOM 渲染）留在段落里，译文里克隆；<d-code> 不翻译', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  // 摘自 nanotron-ultrascale-playbook：<d-math> 的 TeX 源码在 light DOM，KaTeX 渲染在 Shadow DOM
+  const html =
+    '<body><p id="a">The <strong><em>batch size</em></strong> (<d-math>bs</d-math>) is one of the important hyperparameters for model training.</p>' +
+    '<p id="b">The <d-math>bs</d-math> (in samples) can be computed from the sequence length (<d-math>seq</d-math>) as follows:</p>' +
+    '<d-math block id="m">bst=bs *seq</d-math>' +
+    '<p id="c">See the paper on large batch training<d-cite bibtex-key="mc2018" style="display:inline-block"></d-cite>, or section 4.2.</p>' +
+    '<d-code block language="python" style="display:block">def register_backward_hook(self, hook):\n    return hook</d-code></body>';
+  const ctx = boot(html, {});
+  const w = ctx.window;
+  w.eval(`
+    class Rendered extends HTMLElement {
+      constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<span class="out"></span>'; }
+      connectedCallback() { this.shadowRoot.querySelector('.out').textContent = '[' + this.textContent + ']'; }
+    }
+    customElements.define('d-math', class extends Rendered {});
+    customElements.define('d-cite', class extends Rendered {});
+    customElements.define('d-code', class extends Rendered {});
+  `);
+  await tick();
+  await ctx.send({ type: 'bt:translate' });
+  await tick(300);
+
+  const sent = ctx.requests.flat();
+  assert.ok(sent.some((s) => /\(<k\d>bs<\/k\d>\) is one of/.test(s)), JSON.stringify(sent));
+  assert.ok(sent.some((s) => /\(<k\d>seq<\/k\d>\) as follows:$/.test(s)), JSON.stringify(sent));
+  assert.ok(!sent.some((s) => s.includes('register_backward_hook')), '<d-code> 不应送翻');
+  assert.ok(!sent.some((s) => s.includes('bst=bs')), '块级公式不应送翻');
+
+  const doc = w.document;
+  for (const id of ['a', 'b', 'c']) {
+    const p = doc.getElementById(id);
+    assert.equal(p.querySelector('[data-bt-run]'), null, `#${id} 不应被拆开`);
+    assert.equal(p.querySelectorAll('.bt-translation').length, 1, `#${id} 只应有一条译文`);
+  }
+  const tb = doc.querySelector('#b .bt-translation');
+  const maths = tb.querySelectorAll('d-math');
+  assert.deepEqual([...maths].map((m) => m.textContent), ['bs', 'seq']);
+  assert.equal(maths[1].shadowRoot.textContent, '[seq]', '克隆的公式应由组件重新渲染');
+  assert.ok(doc.querySelector('#c .bt-translation d-cite[bibtex-key="mc2018"]'));
+  assert.equal(doc.getElementById('m').querySelector('.bt-translation'), null);
+  assert.equal(doc.querySelector('d-code .bt-translation'), null);
+});
+
+test('其他公式写法：MathJax 2 的 <script>、Wikipedia 的 <link>、MediaWiki 图片公式、公式图片', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  const tail = ' be the input value here.';
+  const html =
+    // MathJax 2：渲染结果后面紧跟 <script type="math/tex">，旧逻辑会在这里把段落拆开
+    `<body><p id="mj2">Let <span class="MathJax"><span class="math"><span class="mi">x</span></span></span><script type="math/tex">x</script>${tail}</p>` +
+    // Wikipedia {{math}} 模板前的 <link rel="mw-deduplicated-inline-style">
+    '<p id="wk">In the case of <link rel="mw-deduplicated-inline-style" href="mw-data:x"><span class="texhtml"><i>K</i> = 1</span>, the sole component is 1.</p>' +
+    // 旧版 MediaWiki：隐藏的 MathML + SVG 回退图片
+    `<p id="mwe">Let <span class="mwe-math-element"><span class="mwe-math-mathml-inline" style="display:none"><math><mi>x</mi></math></span>` +
+    `<img class="mwe-math-fallback-image-inline" alt="{\\displaystyle x}" src="https://wikimedia.org/api/rest_v1/media/math/render/svg/1"></span>${tail}</p>` +
+    `<dl><dd id="mweb"><span class="mwe-math-element"><img class="mwe-math-fallback-image-display" alt="{\\displaystyle \\sigma (z)_i}" src="x.svg"></span></dd></dl>` +
+    // 公式图片：WordPress.com、知乎
+    `<p id="wp">Let <img class="latex" src="https://s0.wp.com/latex.php?latex=x" alt="x">${tail}</p>` +
+    `<p id="zh">Let <img eeimg="1" src="https://www.zhihu.com/equation?tex=y" alt="y">${tail}</p>` +
+    '<p id="only" style="text-align:center"><img class="latex" src="https://s0.wp.com/latex.php?latex=s" alt="\\sum_{i=1}^n x_i"></p>' +
+    // 普通图片仍然不进译文
+    `<p id="pic">Let <img src="photo.jpg" alt="a cat">${tail}</p></body>`;
+  const ctx = boot(html, {});
+  await tick();
+  await ctx.send({ type: 'bt:translate' });
+  await tick(300);
+
+  const sent = ctx.requests.flat();
+  const doc = ctx.window.document;
+  for (const id of ['mj2', 'wk', 'mwe', 'wp', 'zh', 'pic']) {
+    const p = doc.getElementById(id);
+    assert.equal(p.querySelector('[data-bt-run]'), null, `#${id} 不应被拆开`);
+    assert.equal(p.querySelectorAll('.bt-translation').length, 1, `#${id} 只应有一条译文`);
+  }
+  assert.ok(sent.includes('Let <k0>x</k0> be the input value here.'), JSON.stringify(sent));
+  assert.ok(sent.includes('Let <k0>{\\displaystyle x}</k0> be the input value here.'), JSON.stringify(sent));
+  assert.ok(sent.includes('Let <k0>y</k0> be the input value here.'), JSON.stringify(sent));
+  assert.ok(sent.includes('Let be the input value here.'), '普通图片不当作公式');
+
+  assert.ok(doc.querySelector('#mj2 .bt-translation span.MathJax'));
+  assert.equal(doc.querySelector('#mj2 .bt-translation script'), null, '<script> 不进译文');
+  assert.ok(doc.querySelector('#mwe .bt-translation .mwe-math-element img'));
+  assert.ok(doc.querySelector('#wp .bt-translation img.latex'));
+  assert.ok(doc.querySelector('#zh .bt-translation img[eeimg]'));
+  // 只有一个公式的段落、独立成行的公式不翻译
+  assert.equal(doc.querySelector('#only .bt-translation'), null);
+  assert.equal(doc.querySelector('#mweb .bt-translation'), null);
+});
+
 /**
  * 顶层页面 + 一个 iframe，各自装载 content.js；
  * 用一个假的 background 按 frameId 转发消息（广播、进度上报、加入翻译）。
