@@ -10,19 +10,42 @@ import { translateBatch, testConnection } from './lib/translator.js';
 import { cacheKey, cacheGetMany, cacheSetMany, cacheClear, cacheStats } from './lib/cache.js';
 
 const MENU_ID = 'bt-translate-page';
+const MENU_SEL_TRANSLATE = 'bt-translate-selection';
+const MENU_SEL_SKIP = 'bt-skip-selection';
 
 chrome.runtime.onInstalled.addListener(async (details) => {
+  const ignore = () => void chrome.runtime.lastError;
   chrome.contextMenus.create(
     { id: MENU_ID, title: '对照翻译：翻译本页 / 恢复原文', contexts: ['page', 'selection'] },
-    () => void chrome.runtime.lastError
+    ignore
+  );
+  chrome.contextMenus.create(
+    { id: MENU_SEL_TRANSLATE, title: '翻译选中的段落', contexts: ['selection'] },
+    ignore
+  );
+  chrome.contextMenus.create(
+    { id: MENU_SEL_SKIP, title: '选中的段落不翻译', contexts: ['selection'] },
+    ignore
   );
   if (details.reason === 'install') {
     chrome.runtime.openOptionsPage();
   }
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === MENU_ID && tab && tab.id != null) toggleTab(tab.id);
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (!tab || tab.id == null) return;
+  if (info.menuItemId === MENU_ID) {
+    toggleTab(tab.id);
+    return;
+  }
+  const type =
+    info.menuItemId === MENU_SEL_TRANSLATE ? 'bt:selTranslate' :
+    info.menuItemId === MENU_SEL_SKIP ? 'bt:selSkip' : null;
+  if (!type || !(await ensureContent(tab.id))) return;
+  // 发给选区所在的框架（iframe 里选中的文字也能处理）
+  chrome.tabs.sendMessage(tab.id, { type }, { frameId: info.frameId || 0 }).catch((e) => {
+    console.warn('[对照翻译]', e.message);
+  });
 });
 
 chrome.commands.onCommand.addListener(async (cmd) => {

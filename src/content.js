@@ -55,6 +55,8 @@
     runWrappers: [],
     observer: null,
     lastError: '',
+    // 用户右键标记为“不翻译”的段落（元素，或行内片段的第一个节点）；只在本次打开页面期间有效
+    skipped: new Set(),
   };
 
   /* ---------------------------------------------------------------- 工具 */
@@ -221,7 +223,7 @@
 
   /* -------------------------------------------------------- 段落收集 */
 
-  function collectTargets(root) {
+  function collectTargets(root, { ignoreSkip = false } = {}) {
     const out = [];
     visit(root);
     return out;
@@ -232,6 +234,7 @@
       if (el.namespaceURI && el.namespaceURI !== HTML_NS) return; // SVG / MathML 等
       if (SKIP_TAGS.has(el.tagName.toUpperCase()) || isOurs(el)) return;
       if (el.hasAttribute(DONE_ATTR)) return;
+      if (!ignoreSkip && state.skipped.has(el)) return;
       if (el.isContentEditable) return;
       if (isHidden(el)) return;
 
@@ -249,6 +252,10 @@
       let run = [];
       const flush = () => {
         if (!run.length) return;
+        if (!ignoreSkip && state.skipped.has(run[0])) {
+          run = [];
+          return;
+        }
         const { text, keeps } = buildText(run);
         if (text.length >= 12 && shouldTranslateText(proseOf(text, keeps))) {
           const wrapper = document.createElement('span');
@@ -554,6 +561,130 @@
       broadcast({ type: 'bt:frameRestore' });
     }
     notify();
+  }
+
+  /* ---------------------------------------------------- 选中段落 */
+
+  /** 选区和元素是否有实际重叠的文字（三击选中一段时，选区终点常落在下一段开头，不算） */
+  function overlaps(range, node) {
+    try {
+      const r = document.createRange();
+      r.selectNodeContents(node);
+      if (r.comparePoint(range.endContainer, range.endOffset) < 0) return false;
+      if (r.comparePoint(range.startContainer, range.startOffset) > 0) return false;
+      if (r.comparePoint(range.startContainer, range.startOffset) === 0) r.setStart(range.startContainer, range.startOffset);
+      if (r.comparePoint(range.endContainer, range.endOffset) === 0) r.setEnd(range.endContainer, range.endOffset);
+      return r.toString().trim() !== '';
+    } catch {
+      return false;
+    }
+  }
+
+  function selectionRange() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+    return sel.getRangeAt(0);
+  }
+
+  /** 选区所在的块级容器：从公共祖先往上走出行内元素和译文 */
+  function selectionRoot(range) {
+    let n = range.commonAncestorContainer;
+    if (n.nodeType !== Node.ELEMENT_NODE) n = n.parentElement;
+    const tr = n && n.closest('.bt-translation');
+    if (tr) n = tr.parentElement;
+    while (n && n !== document.body && n.parentElement && (isInline(n) || n.hasAttribute('data-bt-run'))) {
+      n = n.parentElement;
+    }
+    return n;
+  }
+
+  /** 已插入译文（或正在翻译、翻译失败）且和选区重叠的段落 */
+  function translatedHosts(range) {
+    return Array.from(document.querySelectorAll('[' + DONE_ATTR + ']')).filter((h) => overlaps(range, h));
+  }
+
+  function removeTranslation(host) {
+    for (const c of Array.from(host.children)) {
+      if (c.classList.contains('bt-translation')) c.remove();
+    }
+    host.removeAttribute(DONE_ATTR);
+  }
+
+  /** 把一个行内片段包装还原回原来的节点 */
+  function unwrapRun(w) {
+    if (w.parentNode) {
+      while (w.firstChild) w.parentNode.insertBefore(w.firstChild, w);
+      w.remove();
+    }
+    state.runWrappers = state.runWrappers.filter((x) => x !== w);
+  }
+
+  /** 收集选区覆盖到的未翻译段落；没被选中的行内片段包装立即还原 */
+  function selectedTargets(range, opts) {
+    const root = selectionRoot(range);
+    if (!root) return [];
+    const all = collectTargets(root, opts);
+    const picked = [];
+    for (const t of all) {
+      if (overlaps(range, t.el)) picked.push(t);
+      else if (t.el.hasAttribute('data-bt-run')) unwrapRun(t.el);
+    }
+    return picked;
+  }
+
+  /** 右键“翻译选中的段落”：已标记为不翻译的也会重新翻译；翻译失败的会重试 */
+  async function translateSelection() {
+    const range = selectionRange();
+    if (!range) return 0;
+    await loadSettings();
+    for (const h of translatedHosts(range)) {
+      if (h.querySelector(':scope > .bt-translation[data-bt-state="error"]')) removeTranslation(h);
+    }
+    const targets = selectedTargets(range, { ignoreSkip: true });
+    for (const t of targets) {
+      state.skipped.delete(t.el);
+      if (t.el.firstChild) state.skipped.delete(t.el.firstChild);
+    }
+    if (!targets.length) return 0;
+    const wasIdle = state.phase === 'idle';
+    if (wasIdle) {
+      state.phase = 'running';
+      state.total = state.done = state.failed = 0;
+      state.lastError = '';
+    }
+    await translateTargets(targets);
+    if (wasIdle && state.phase === 'running') state.phase = 'done';
+    notify();
+    return targets.length;
+  }
+
+  /** 右键“选中的段落不翻译”：去掉已有译文，本页之后的整页翻译也会跳过这些段落 */
+  async function skipSelection() {
+    const range = selectionRange();
+    if (!range) return 0;
+    await loadSettings();
+    let count = 0;
+    for (const h of translatedHosts(range)) {
+      removeTranslation(h);
+      if (h.hasAttribute('data-bt-run')) {
+        state.skipped.add(h.firstChild);
+        unwrapRun(h);
+      } else {
+        state.skipped.add(h);
+      }
+      count++;
+    }
+    for (const t of selectedTargets(range)) {
+      if (t.el.hasAttribute('data-bt-run')) {
+        state.skipped.add(t.el.firstChild);
+        unwrapRun(t.el);
+      } else {
+        state.skipped.add(t.el);
+      }
+      count++;
+    }
+    notify();
+    return count;
   }
 
   /* ---------------------------------------------------------- 批处理 */
@@ -982,6 +1113,15 @@
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || typeof msg.type !== 'string') return false;
+    // 右键选中文字的指令由 background 直接发给选区所在的框架
+    if (msg.type === 'bt:selTranslate' || msg.type === 'bt:selSkip') {
+      const run = msg.type === 'bt:selTranslate' ? translateSelection : skipSelection;
+      run().then(
+        (count) => sendResponse({ ok: true, count }),
+        (e) => sendResponse({ ok: false, error: e.message })
+      );
+      return true;
+    }
     if (IS_TOP === SUB_FRAME_MSGS.has(msg.type)) return false;
     (async () => {
       if (!state.settings) {

@@ -317,6 +317,70 @@ test('恢复原文后 DOM 与原始页面完全一致', { skip: !JSDOM && '未�
   assert.equal(ctx.window.document.body.innerHTML.trim(), original);
 });
 
+test('右键选中文字：单独翻译选中的段落、标记为不翻译', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  const body =
+    '<p id="a">First paragraph text here.</p><p id="b">Second paragraph text here.</p>' +
+    '<p id="c">Third paragraph text here.</p>' +
+    '<div id="d">Lead inline text in a div.<p id="n">Nested block paragraph.</p></div>';
+  const ctx = boot(`<body>${body}</body>`, {});
+  await tick();
+  const doc = ctx.window.document;
+  const has = (id) => !!doc.querySelector(`#${id} > .bt-translation`);
+  const lead = () => doc.getElementById('d').firstChild;
+  /** 模拟鼠标选区；endAtNext 模拟三击选中整段时终点落在下一段开头 */
+  const select = (startNode, startOff, endNode, endOff) => {
+    const r = doc.createRange();
+    r.setStart(startNode, startOff);
+    r.setEnd(endNode, endOff);
+    const sel = ctx.window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  };
+  const text = (id) => doc.getElementById(id).firstChild;
+
+  // 只选中第二段里的几个字 → 只翻译第二段
+  select(text('b'), 3, text('b'), 12);
+  await ctx.send({ type: 'bt:selTranslate' });
+  await tick(200);
+  assert.deepEqual(['a', 'b', 'c', 'n'].map(has), [false, true, false, false]);
+
+  // 整页翻译补齐其余段落
+  await ctx.send({ type: 'bt:restore' });
+  await ctx.send({ type: 'bt:translate' });
+  await tick(300);
+  assert.deepEqual(['a', 'b', 'c', 'n'].map(has), [true, true, true, true]);
+  assert.ok(doc.querySelector('#d > [data-bt-run] > .bt-translation'));
+
+  // 从第一段选到第二段，终点落在第三段开头 → 第一、二段去掉译文，第三段不受影响
+  select(text('a'), 0, text('c'), 0);
+  await ctx.send({ type: 'bt:selSkip' });
+  assert.deepEqual(['a', 'b', 'c'].map(has), [false, false, true]);
+  // 行内片段也能标记，包装被还原
+  const leadText = doc.querySelector('#d > [data-bt-run]').firstChild;
+  select(leadText, 0, leadText, 4);
+  await ctx.send({ type: 'bt:selSkip' });
+  assert.equal(doc.querySelector('#d > [data-bt-run]'), null);
+  assert.equal(lead().nodeValue, 'Lead inline text in a div.');
+
+  // 再次整页翻译时跳过被标记的段落
+  await ctx.send({ type: 'bt:restore' });
+  ctx.requests.length = 0;
+  await ctx.send({ type: 'bt:translate' });
+  await tick(300);
+  assert.deepEqual(['a', 'b', 'c', 'n'].map(has), [false, false, true, true]);
+  assert.equal(doc.querySelector('#d > [data-bt-run]'), null);
+  assert.ok(!ctx.requests.flat().some((s) => s.startsWith('First') || s.startsWith('Lead')));
+
+  // 对标记过的段落选“翻译选中的段落”可以取消标记
+  select(text('a'), 0, text('a'), 5);
+  await ctx.send({ type: 'bt:selTranslate' });
+  await tick(200);
+  assert.ok(has('a'));
+
+  await ctx.send({ type: 'bt:restore' });
+  assert.equal(doc.body.innerHTML.replace(/<div id="bilingual-translate-root"[\s\S]*$/, ''), body);
+});
+
 test('域名自动翻译 + 动态内容自动翻译 + 隐藏悬浮按钮', { skip: !JSDOM && '未安装 jsdom' }, async () => {
   const ctx = boot(
     '<body><div id="feed"><p>The quick brown fox jumps over the lazy dog.</p></div></body>',
