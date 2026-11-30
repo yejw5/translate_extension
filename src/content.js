@@ -888,7 +888,9 @@
   /* ------------------------------------------------- 动态内容监听 */
 
   function startObserver() {
-    if (state.observer) return;
+    // 空白 iframe、还没生成 <body> 的文档里 document.body 是 null
+    const root = document.body || document.documentElement;
+    if (state.observer || !root) return;
     let timer = null;
     const pending = new Set();
     state.observer = new MutationObserver((records) => {
@@ -918,7 +920,7 @@
         }
       }, 900);
     });
-    state.observer.observe(document.body, { childList: true, subtree: true });
+    state.observer.observe(root, { childList: true, subtree: true });
   }
 
   function stopObserver() {
