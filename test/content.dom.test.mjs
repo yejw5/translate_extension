@@ -544,6 +544,37 @@ test('其他公式写法：MathJax 2 的 <script>、Wikipedia 的 <link>、Media
   assert.equal(doc.querySelector('#mweb .bt-translation'), null);
 });
 
+test('arXiv 脚注：隐藏或浮动到旁边的脚注内容不并进正文，编号以 <sup> 保留', { skip: !JSDOM && '未安装 jsdom' }, async () => {
+  // LaTeXML 的脚注结构：编号 + 正文（宽屏浮动成旁注，窄屏 display:none、悬停才弹出）
+  const note = (id) =>
+    `<span id="${id}" class="ltx_note ltx_role_footnote"><sup class="ltx_note_mark">3</sup>` +
+    '<span class="ltx_note_outer"><span class="ltx_note_content"><sup class="ltx_note_mark">3</sup>' +
+    '<span class="ltx_tag ltx_tag_note">3</span>The tensor parallel group is the group of accelerators.</span></span></span>';
+  const html =
+    '<head><style>.ltx_tag_note{display:none} #narrow .ltx_note_outer{display:none} #wide .ltx_note_outer{float:right}</style></head>' +
+    `<body><p id="narrow">Activations are divided across the tensor parallel group${note('n1')}. Assuming more.</p>` +
+    `<p id="wide">Activations are divided across the tensor parallel group${note('n2')}. Assuming more.</p>` +
+    '<p id="cap"><span style="float:left">T</span>his paragraph starts with a drop cap.</p></body>';
+  const ctx = boot(html, {});
+  await tick();
+  await ctx.send({ type: 'bt:translate' });
+  await tick(300);
+
+  const sent = ctx.requests.flat();
+  const main = 'Activations are divided across the tensor parallel group<k0>3</k0>. Assuming more.';
+  assert.equal(sent.filter((t) => t === main).length, 2, JSON.stringify(sent));
+  // 宽屏旁注单独翻译一次，译文放在旁注里；窄屏隐藏的脚注不送翻
+  const notes = sent.filter((t) => t.includes('group of accelerators'));
+  assert.deepEqual(notes, ['<k0>3</k0>The tensor parallel group is the group of accelerators.']);
+  const doc = ctx.window.document;
+  assert.ok(doc.querySelector('#n2 .ltx_note_outer > .bt-translation'));
+  assert.equal(doc.querySelector('#n1 .bt-translation'), null);
+  // 正文译文里的脚注编号是真正的 <sup>
+  assert.equal(doc.querySelector('#narrow > .bt-translation sup').textContent, '3');
+  // 首字下沉这类单字母浮动元素仍属于正文
+  assert.ok(sent.includes('This paragraph starts with a drop cap.'), JSON.stringify(sent));
+});
+
 /**
  * 顶层页面 + 一个 iframe，各自装载 content.js；
  * 用一个假的 background 按 frameId 转发消息（广播、进度上报、加入翻译）。

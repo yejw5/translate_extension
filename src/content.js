@@ -24,7 +24,8 @@
   ]);
 
   // 译文里需要还原成真正元素的行内标签（主要是超链接，保证对照阅读时高亮一致）
-  const KEEP_TAGS = new Set(['A', 'CODE', 'STRONG', 'B', 'EM', 'I', 'MARK', 'KBD', 'ABBR']);
+  // SUP/SUB：脚注编号、上下标，否则 "group<sup>3</sup>" 会被渲染成 "组3"
+  const KEEP_TAGS = new Set(['A', 'CODE', 'STRONG', 'B', 'EM', 'I', 'MARK', 'KBD', 'ABBR', 'SUP', 'SUB']);
   const MAX_KEEPS = 32;
 
   const LETTER_RE = /\p{L}/u;
@@ -101,6 +102,26 @@
     if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
     const cs = getComputedStyle(el);
     return cs.display === 'none' || cs.visibility === 'hidden';
+  }
+
+  /**
+   * 段落内部不参与正文排版的部分：
+   * - 'hidden'：display:none（悬停才弹出的脚注、只给屏幕阅读器的文本等），不送翻
+   * - 'detached'：浮动或绝对定位、且不止一个词的内容（arXiv/LaTeXML 的旁注脚注、行内弹出框），
+   *   不并进所在段落，单独作为一段翻译。首字下沉这类单个字母的浮动元素仍算正文。
+   */
+  function flowOf(el) {
+    let cs;
+    try {
+      cs = getComputedStyle(el);
+    } catch {
+      return '';
+    }
+    if (cs.display === 'none') return 'hidden';
+    const float = cs.cssFloat || cs.float;
+    const outOfFlow = (float && float !== 'none') || cs.position === 'absolute' || cs.position === 'fixed';
+    if (outOfFlow && /\S\s+\S/.test(el.textContent || '')) return 'detached';
+    return '';
   }
 
   function isOurs(el) {
@@ -243,8 +264,9 @@
         (n) => n.nodeType === Node.ELEMENT_NODE && !isInline(n)
       );
       if (!hasBlockChild) {
-        const { text, keeps } = buildText(children);
+        const { text, keeps, detached } = buildText(children);
         if (shouldTranslateText(proseOf(text, keeps))) out.push({ el, text, keeps });
+        detached.forEach(visit);
         return;
       }
 
@@ -256,7 +278,7 @@
           run = [];
           return;
         }
-        const { text, keeps } = buildText(run);
+        const { text, keeps, detached } = buildText(run);
         if (text.length >= 12 && shouldTranslateText(proseOf(text, keeps))) {
           const wrapper = document.createElement('span');
           wrapper.setAttribute('data-bt-run', '1');
@@ -266,6 +288,7 @@
           out.push({ el: wrapper, text, keeps });
         }
         run = [];
+        detached.forEach(visit);
       };
       for (const node of children) {
         if (isInline(node)) {
@@ -283,21 +306,30 @@
    * 提取待翻译文本：
    * - <br> 变成真正的换行（文本节点内部的换行只是 HTML 排版，折叠成空格）
    * - 超链接等行内元素包成 <kN>…</kN> 标记，译文里按标记还原成真正的元素
-   * - 被跳过的标签（script/pre 等）内容丢弃
-   * 返回 { text, keeps }，keeps[N] 是第 N 个标记对应的原始元素。
+   * - 被跳过的标签（script/pre 等）、display:none 的内容丢弃
+   * - 浮动 / 绝对定位的旁注不并入本段，放进 detached 由调用方单独翻译
+   * 返回 { text, keeps, detached }，keeps[N] 是第 N 个标记对应的原始元素。
    */
   function buildText(nodes) {
     const keeps = [];
+    const detached = [];
     const preserve = state.settings.preserveInline !== false;
     let s = '';
     for (const n of nodes) s += walk(n, false);
-    return { text: normalize(s), keeps };
+    return { text: normalize(s), keeps, detached };
 
     function walk(node, insideKeep) {
       if (node.nodeType === Node.TEXT_NODE) return (node.nodeValue || '').replace(/\s+/g, ' ');
       if (node.nodeType !== Node.ELEMENT_NODE) return '';
       const tag = node.tagName.toUpperCase();
       if (tag === 'BR') return '\n';
+      if (SKIP_TAGS.has(tag) && !isAtomicInline(node)) return '';
+      const flow = flowOf(node);
+      if (flow === 'hidden') return '';
+      if (flow === 'detached') {
+        detached.push(node);
+        return '';
+      }
       if (isAtomicInline(node)) {
         const tex = mathText(node) || '*';
         if (!preserve || insideKeep || keeps.length >= MAX_KEEPS) return tex;
@@ -365,6 +397,7 @@
         } else if (child.nodeType === Node.ELEMENT_NODE) {
           const tag = child.tagName.toUpperCase();
           if (isOurs(child) || SKIP_TAGS.has(tag) || isMathRoot(child) || isOpaqueComponent(child)) continue;
+          if (flowOf(child)) continue; // 隐藏内容、旁注不代表本段的字体风格
           walk(child);
         }
       }
